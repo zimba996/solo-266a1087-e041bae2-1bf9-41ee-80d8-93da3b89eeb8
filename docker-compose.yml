@@ -1,0 +1,35 @@
+name: coldstore-temp
+
+services:
+  api:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      DEVICES: '{"thermostat-1": "thermostat-1:9101", "thermostat-2": "thermostat-2:9102"}'
+      PORT_POOL: "5001-5005"
+      QUERY_TIMEOUT_SECONDS: "1.0"
+      QUARANTINE_SECONDS: "8.0"
+    depends_on:
+      - thermostat-1
+      - thermostat-2
+
+  thermostat-1:
+    build: .
+    command: ["python", "-m", "simulator.thermostat"]
+    ports:
+      - "9101:9101/udp"   # published so you can send SET_DELAY from the host
+    environment:
+      LISTEN_PORT: "9101"
+      RESPONSE_DELAY_SECONDS: "0.2"
+      TEMP_BASE: "-18.0"
+
+  thermostat-2:
+    build: .
+    command: ["python", "-m", "simulator.thermostat"]
+    ports:
+      - "9102:9102/udp"
+    environment:
+      LISTEN_PORT: "9102"
+      RESPONSE_DELAY_SECONDS: "0.2"
+      TEMP_BASE: "-21.5"
