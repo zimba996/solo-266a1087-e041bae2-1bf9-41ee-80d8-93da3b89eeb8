@@ -12,6 +12,7 @@ class Settings:
     pool_ports: tuple[int, ...]          # fixed pool of local UDP ports
     query_timeout_seconds: float         # how long to wait for a reply
     quarantine_seconds: float            # how long a (port, device) pair stays frozen after a timeout
+    state_dir: str                       # durable recovery journal directory
 
 
 def _parse_port_pool(spec: str) -> tuple[int, ...]:
@@ -62,4 +63,5 @@ def load_settings(env: dict[str, str] | None = None) -> Settings:
         pool_ports=_parse_port_pool(env.get("PORT_POOL", "5001-5005")),
         query_timeout_seconds=float(env.get("QUERY_TIMEOUT_SECONDS", "2.0")),
         quarantine_seconds=float(env.get("QUARANTINE_SECONDS", "30.0")),
+        state_dir=env.get("STATE_DIR", "/var/lib/coldstore"),
     )

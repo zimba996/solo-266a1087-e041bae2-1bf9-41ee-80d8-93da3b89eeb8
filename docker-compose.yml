@@ -10,6 +10,9 @@ services:
       PORT_POOL: "5001-5005"
       QUERY_TIMEOUT_SECONDS: "1.0"
       QUARANTINE_SECONDS: "8.0"
+      STATE_DIR: "/var/lib/coldstore"
+    volumes:
+      - api-state:/var/lib/coldstore
     depends_on:
       - thermostat-1
       - thermostat-2
@@ -33,3 +36,6 @@ services:
       LISTEN_PORT: "9102"
       RESPONSE_DELAY_SECONDS: "0.2"
       TEMP_BASE: "-21.5"
+
+volumes:
+  api-state:

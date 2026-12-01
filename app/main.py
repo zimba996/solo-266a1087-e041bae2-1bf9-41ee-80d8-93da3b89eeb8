@@ -9,12 +9,15 @@ from fastapi import FastAPI, HTTPException, Query
 
 from .config import load_settings
 from .pool import BusyError, DeviceQueryPool, QueryTimeoutError
+from .state import PersistenceError, RecoveryJournal
 
 settings = load_settings()
+journal = RecoveryJournal(settings.state_dir)
 pool = DeviceQueryPool(
     settings.pool_ports,
     query_timeout=settings.query_timeout_seconds,
     quarantine_seconds=settings.quarantine_seconds,
+    journal=journal,
 )
 
 QUERY_PAYLOAD = b"TEMP?"
@@ -49,8 +52,11 @@ async def _resolve_devices(attempts: int = 30, delay: float = 1.0) -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # Bind the pool ports first so replies to pre-crash queries can arrive
+    # immediately, then replay the journal to restore quarantines.
     await pool.start()
     await _resolve_devices()
+    await pool.load_recovery()
     yield
     await pool.close()
 
@@ -74,11 +80,17 @@ async def sample(device: str = Query(..., description="device name from /devices
     if addr is None:
         raise HTTPException(status_code=404, detail=f"unknown device {device!r}")
     try:
-        data, port, latency = await pool.query(addr, QUERY_PAYLOAD)
+        data, port, latency = await pool.query(addr, QUERY_PAYLOAD, device)
     except BusyError:
         raise HTTPException(
             status_code=409,
             detail=f"device {device!r} is busy: no pool port available right now",
+        )
+    except PersistenceError as exc:
+        # The query was not sent: its recovery state could not be saved.
+        raise HTTPException(
+            status_code=503,
+            detail=f"cannot persist recovery state, query not sent: {exc}",
         )
     except QueryTimeoutError as exc:
         raise HTTPException(
@@ -117,5 +129,21 @@ async def pool_state() -> dict:
     return {
         "query_timeout_seconds": settings.query_timeout_seconds,
         "quarantine_seconds": settings.quarantine_seconds,
+        "state": {
+            "path": journal.path,
+            "available": journal.available,
+            "error": journal.error,
+            "recovered_at_startup": [
+                {
+                    "port": item.port,
+                    "device": name_of(item.address)
+                    if item.device_name is None
+                    else item.device_name,
+                    "until": item.until,
+                    "source": item.source,
+                }
+                for item in pool.recovery.quarantines
+            ],
+        },
         "ports": pool.snapshot(name_of),
     }

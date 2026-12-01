@@ -10,12 +10,16 @@ Env vars:
   DEVICE2          default thermostat-2
   DEVICE1_CONTROL  host:port of device 1's UDP socket (default 127.0.0.1:9101)
   POOL_SIZE        expected pool size (default 5)
+  RESTART_CMD      optional shell command that restarts the api service
+                   (e.g. "docker compose restart api"); the crash-recovery
+                   checks only run when it is set.
 """
 from __future__ import annotations
 
 import json
 import os
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -28,6 +32,7 @@ DEVICE2 = os.environ.get("DEVICE2", "thermostat-2")
 _ctrl = os.environ.get("DEVICE1_CONTROL", "127.0.0.1:9101")
 CONTROL1 = (_ctrl.rpartition(":")[0], int(_ctrl.rpartition(":")[2]))
 POOL_SIZE = int(os.environ.get("POOL_SIZE", "5"))
+RESTART_CMD = os.environ.get("RESTART_CMD", "").strip()
 
 failures: list[str] = []
 
@@ -67,6 +72,29 @@ def quarantined_ports(device: str) -> set[int]:
 def dropped_total() -> int:
     _, body = http_get("/pool")
     return sum(p["dropped_datagrams"] for p in body["ports"])
+
+
+def quarantine_sources(device: str) -> dict[int, str]:
+    _, body = http_get("/pool")
+    return {
+        p["port"]: q["source"]
+        for p in body["ports"]
+        for q in p["quarantined"]
+        if q["device"] == device
+    }
+
+
+def wait_healthy(timeout: float = 60.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            status, _ = http_get("/healthz")
+            if status == 200:
+                return True
+        except (urllib.error.URLError, ConnectionError, TimeoutError):
+            pass
+        time.sleep(0.5)
+    return False
 
 
 def main() -> int:
@@ -140,6 +168,50 @@ def main() -> int:
     check("quarantine expires", not quarantined_ports(DEVICE1))
     status, body = http_get(f"/sample?device={DEVICE1}")
     check("device samples normally after quarantine", status == 200, f"{status} {body}")
+
+    # 7. crash recovery (needs RESTART_CMD): kill the api while a slow query is
+    #    in flight, restart it, and check the pair is quarantined from recovery.
+    if RESTART_CMD:
+        _, pool_body = http_get("/pool")
+        quarantine_seconds = float(pool_body["quarantine_seconds"])
+        set_delay(float(pool_body["query_timeout_seconds"]) + 3.0)
+        err: list[Exception] = []
+
+        def slow_sample() -> None:
+            try:
+                http_get(f"/sample?device={DEVICE1}")
+            except Exception as exc:  # noqa: BLE001 - the service dies mid-call
+                err.append(exc)
+
+        t = threading.Thread(target=slow_sample, daemon=True)
+        t.start()
+        time.sleep(0.3)  # let the query be sent and journaled
+        subprocess.run(RESTART_CMD, shell=True, check=True)
+        t.join(timeout=10)
+        check("api restarts after crash", wait_healthy(), "")
+        set_delay(0.2)
+        sources = quarantine_sources(DEVICE1)
+        check(
+            "unconfirmed query quarantined from recovery",
+            "recovery" in sources.values(),
+            f"sources={sources}",
+        )
+        recovered = {
+            port for port, source in sources.items() if source == "recovery"
+        }
+        status, body = http_get(f"/sample?device={DEVICE1}")
+        check(
+            "device not served from recovered port",
+            status == 200 and body.get("port") not in recovered,
+            f"{status} {body} recovered={recovered}",
+        )
+        status, body = http_get(f"/sample?device={DEVICE2}")
+        check("other device served after recovery", status == 200, f"{status} {body}")
+        # wait out the recovery quarantine, then the pair is usable again
+        deadline = time.monotonic() + quarantine_seconds + 5
+        while time.monotonic() < deadline and quarantined_ports(DEVICE1):
+            time.sleep(0.5)
+        check("recovery quarantine expires", not quarantined_ports(DEVICE1))
 
     print()
     if failures:
